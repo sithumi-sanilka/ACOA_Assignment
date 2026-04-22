@@ -1,158 +1,278 @@
-from __future__ import annotations
-
-import multiprocessing as mp
-import random
-import threading
 import time
-from typing import Dict, List, Tuple
-
+import csv
+import os
+import math
+import threading
+import multiprocessing as mp
 import psutil
 
+# =========================
+# CONFIGURATION
+# =========================
+WORKLOAD_SIZE = 12_000_000
+THREAD_PROCESS_COUNTS = [2, 4, 8]
 
-def _build_matrix(size: int, seed: int) -> List[List[float]]:
-	rng = random.Random(seed)
-	return [[rng.uniform(0.0, 1.0) for _ in range(size)] for _ in range(size)]
+# Results file path
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RESULTS_DIR = os.path.join(BASE_DIR, "results")
+os.makedirs(RESULTS_DIR, exist_ok=True)
 
-
-def _transpose(matrix: List[List[float]]) -> List[List[float]]:
-	return [list(col) for col in zip(*matrix)]
-
-
-def _multiply_rows(
-	matrix_a_rows: List[List[float]], matrix_b_t: List[List[float]]
-) -> List[List[float]]:
-	result_rows: List[List[float]] = []
-	for row in matrix_a_rows:
-		result_row = [sum(a * b for a, b in zip(row, col)) for col in matrix_b_t]
-		result_rows.append(result_row)
-	return result_rows
+CSV_FILE = os.path.join(RESULTS_DIR, "module1_parallelism_results.csv")
 
 
-def run_sequential(size: int) -> float:
-	matrix_a = _build_matrix(size, seed=size)
-	matrix_b = _build_matrix(size, seed=size + 1)
-	matrix_b_t = _transpose(matrix_b)
-
-	start = time.perf_counter()
-	_ = _multiply_rows(matrix_a, matrix_b_t)
-	return time.perf_counter() - start
-
-
-def run_threaded(size: int, threads: int) -> float:
-	matrix_a = _build_matrix(size, seed=size)
-	matrix_b = _build_matrix(size, seed=size + 1)
-	matrix_b_t = _transpose(matrix_b)
-
-	row_count = len(matrix_a)
-	chunk = max(1, row_count // threads)
-	thread_list: List[threading.Thread] = []
-	results: List[List[List[float]]] = [None] * threads  # type: ignore[assignment]
-
-	def worker(index: int, start_row: int, end_row: int) -> None:
-		results[index] = _multiply_rows(matrix_a[start_row:end_row], matrix_b_t)
-
-	start = time.perf_counter()
-	for index in range(threads):
-		start_row = index * chunk
-		end_row = row_count if index == threads - 1 else min(row_count, start_row + chunk)
-		if start_row >= row_count:
-			break
-		thread = threading.Thread(target=worker, args=(index, start_row, end_row))
-		thread.start()
-		thread_list.append(thread)
-
-	for thread in thread_list:
-		thread.join()
-
-	_ = [row for part in results if part for row in part]
-	return time.perf_counter() - start
+# =========================
+# CPU-INTENSIVE TASK
+# =========================
+def heavy_task(start: int, end: int) -> int:
+    """
+    CPU-intensive calculation.
+    This simulates a computational workload.
+    """
+    total = 0
+    for i in range(start, end):
+        total += (i * i) % 97
+    return total
 
 
-def _process_worker(args: Tuple[List[List[float]], List[List[float]]]) -> List[List[float]]:
-	matrix_a_rows, matrix_b_t = args
-	return _multiply_rows(matrix_a_rows, matrix_b_t)
+# =========================
+# HELPER FUNCTIONS
+# =========================
+def split_workload(total_size: int, parts: int):
+    """
+    Split the workload into nearly equal chunks.
+    Returns a list of (start, end) tuples.
+    """
+    chunk_size = total_size // parts
+    ranges = []
+
+    for i in range(parts):
+        start = i * chunk_size
+        end = (i + 1) * chunk_size if i != parts - 1 else total_size
+        ranges.append((start, end))
+
+    return ranges
 
 
-def run_multiprocess(size: int, processes: int) -> float:
-	matrix_a = _build_matrix(size, seed=size)
-	matrix_b = _build_matrix(size, seed=size + 1)
-	matrix_b_t = _transpose(matrix_b)
+def measure_resources_during_run(run_function, *args):
+    """
+    Measure:
+    - execution time
+    - CPU utilization
+    - memory usage
+    while running a given function.
+    """
+    process = psutil.Process(os.getpid())
 
-	row_count = len(matrix_a)
-	chunk = max(1, row_count // processes)
-	tasks: List[Tuple[List[List[float]], List[List[float]]]] = []
+    # Prime cpu_percent measurement
+    psutil.cpu_percent(interval=None)
 
-	for index in range(processes):
-		start_row = index * chunk
-		end_row = row_count if index == processes - 1 else min(row_count, start_row + chunk)
-		if start_row >= row_count:
-			break
-		tasks.append((matrix_a[start_row:end_row], matrix_b_t))
+    start_mem = process.memory_info().rss / (1024 * 1024)  # MB
+    start_time = time.perf_counter()
 
-	start = time.perf_counter()
-	with mp.Pool(processes=processes) as pool:
-		parts = pool.map(_process_worker, tasks)
-	_ = [row for part in parts for row in part]
-	return time.perf_counter() - start
+    result = run_function(*args)
 
+    end_time = time.perf_counter()
+    cpu_percent = psutil.cpu_percent(interval=0.2)
+    end_mem = process.memory_info().rss / (1024 * 1024)  # MB
 
-def _resource_snapshot() -> Tuple[float, float]:
-	process = psutil.Process()
-	cpu_percent = psutil.cpu_percent(interval=0.1)
-	memory_mb = process.memory_info().rss / (1024 * 1024)
-	return cpu_percent, memory_mb
+    execution_time = end_time - start_time
+    memory_used = max(end_mem, start_mem)
+
+    return result, execution_time, cpu_percent, memory_used
 
 
-def run_parallelism_experiment(
-	matrix_sizes: List[int], worker_counts: List[int]
-) -> List[Dict[str, float | int | str]]:
-	records: List[Dict[str, float | int | str]] = []
+# =========================
+# SEQUENTIAL VERSION
+# =========================
+def run_sequential(total_size: int) -> int:
+    return heavy_task(0, total_size)
 
-	for size in matrix_sizes:
-		seq_time = run_sequential(size)
-		cpu_pct, mem_mb = _resource_snapshot()
-		records.append(
-			{
-				"module": "Module_1",
-				"scenario": "matrix_multiplication",
-				"mode": "sequential",
-				"workers": 1,
-				"input_size": size,
-				"execution_time_s": seq_time,
-				"cpu_percent": cpu_pct,
-				"memory_mb": mem_mb,
-			}
-		)
 
-		for workers in worker_counts:
-			thr_time = run_threaded(size, threads=workers)
-			cpu_pct, mem_mb = _resource_snapshot()
-			records.append(
-				{
-					"module": "Module_1",
-					"scenario": "matrix_multiplication",
-					"mode": "threading",
-					"workers": workers,
-					"input_size": size,
-					"execution_time_s": thr_time,
-					"cpu_percent": cpu_pct,
-					"memory_mb": mem_mb,
-				}
-			)
+# =========================
+# MULTITHREADING VERSION
+# =========================
+def thread_worker(start: int, end: int, results: list, index: int):
+    results[index] = heavy_task(start, end)
 
-			mp_time = run_multiprocess(size, processes=workers)
-			cpu_pct, mem_mb = _resource_snapshot()
-			records.append(
-				{
-					"module": "Module_1",
-					"scenario": "matrix_multiplication",
-					"mode": "multiprocessing",
-					"workers": workers,
-					"input_size": size,
-					"execution_time_s": mp_time,
-					"cpu_percent": cpu_pct,
-					"memory_mb": mem_mb,
-				}
-			)
 
-	return records
+def run_threading(total_size: int, num_threads: int) -> int:
+    ranges = split_workload(total_size, num_threads)
+    threads = []
+    results = [0] * num_threads
+
+    for idx, (start, end) in enumerate(ranges):
+        t = threading.Thread(target=thread_worker, args=(start, end, results, idx))
+        threads.append(t)
+        t.start()
+
+    for t in threads:
+        t.join()
+
+    return sum(results)
+
+
+# =========================
+# MULTIPROCESSING VERSION
+# =========================
+def process_worker(args):
+    start, end = args
+    return heavy_task(start, end)
+
+
+def run_multiprocessing(total_size: int, num_processes: int) -> int:
+    ranges = split_workload(total_size, num_processes)
+
+    with mp.Pool(processes=num_processes) as pool:
+        results = pool.map(process_worker, ranges)
+
+    return sum(results)
+
+
+# =========================
+# METRIC CALCULATIONS
+# =========================
+def calculate_speedup(sequential_time: float, parallel_time: float) -> float:
+    if parallel_time == 0:
+        return 0.0
+    return sequential_time / parallel_time
+
+
+def calculate_efficiency(speedup: float, workers: int) -> float:
+    if workers == 0:
+        return 0.0
+    return speedup / workers
+
+
+# =========================
+# SAVE RESULTS
+# =========================
+def save_results_to_csv(results):
+    headers = [
+        "Method",
+        "Workers",
+        "Execution Time (s)",
+        "Speedup",
+        "Efficiency",
+        "CPU Usage (%)",
+        "Memory Usage (MB)",
+        "Result Check"
+    ]
+
+    with open(CSV_FILE, mode="w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(headers)
+
+        for row in results:
+            writer.writerow(row)
+
+
+# =========================
+# DISPLAY RESULTS
+# =========================
+def print_results_table(results):
+    print("\n" + "=" * 95)
+    print(f"{'Method':<18}{'Workers':<10}{'Time (s)':<15}{'Speedup':<12}{'Efficiency':<15}{'CPU (%)':<12}{'Memory (MB)':<13}")
+    print("=" * 95)
+
+    for row in results:
+        method, workers, exec_time, speedup, efficiency, cpu, memory, _ = row
+        print(f"{method:<18}{workers:<10}{exec_time:<15.4f}{speedup:<12.4f}{efficiency:<15.4f}{cpu:<12.2f}{memory:<13.2f}")
+
+    print("=" * 95)
+
+
+# =========================
+# MAIN EXPERIMENT
+# =========================
+def main():
+    print("\nModule 1 - Parallelism Module")
+    print("Comparing Sequential vs Multithreading vs Multiprocessing")
+    print(f"Workload Size: {WORKLOAD_SIZE:,}\n")
+
+    results = []
+
+    # -------------------------
+    # Sequential baseline
+    # -------------------------
+    seq_result, seq_time, seq_cpu, seq_mem = measure_resources_during_run(run_sequential, WORKLOAD_SIZE)
+
+    results.append([
+        "Sequential",
+        1,
+        round(seq_time, 4),
+        round(1.0, 4),
+        round(1.0, 4),
+        round(seq_cpu, 2),
+        round(seq_mem, 2),
+        seq_result
+    ])
+
+    print(f"Sequential completed. Time: {seq_time:.4f} s")
+
+    # -------------------------
+    # Threading runs
+    # -------------------------
+    for num_threads in THREAD_PROCESS_COUNTS:
+        thr_result, thr_time, thr_cpu, thr_mem = measure_resources_during_run(
+            run_threading, WORKLOAD_SIZE, num_threads
+        )
+
+        speedup = calculate_speedup(seq_time, thr_time)
+        efficiency = calculate_efficiency(speedup, num_threads)
+
+        results.append([
+            "Threading",
+            num_threads,
+            round(thr_time, 4),
+            round(speedup, 4),
+            round(efficiency, 4),
+            round(thr_cpu, 2),
+            round(thr_mem, 2),
+            thr_result
+        ])
+
+        print(f"Threading ({num_threads}) completed. Time: {thr_time:.4f} s")
+
+    # -------------------------
+    # Multiprocessing runs
+    # -------------------------
+    for num_processes in THREAD_PROCESS_COUNTS:
+        proc_result, proc_time, proc_cpu, proc_mem = measure_resources_during_run(
+            run_multiprocessing, WORKLOAD_SIZE, num_processes
+        )
+
+        speedup = calculate_speedup(seq_time, proc_time)
+        efficiency = calculate_efficiency(speedup, num_processes)
+
+        results.append([
+            "Multiprocessing",
+            num_processes,
+            round(proc_time, 4),
+            round(speedup, 4),
+            round(efficiency, 4),
+            round(proc_cpu, 2),
+            round(proc_mem, 2),
+            proc_result
+        ])
+
+        print(f"Multiprocessing ({num_processes}) completed. Time: {proc_time:.4f} s")
+
+    # -------------------------
+    # Check correctness
+    # -------------------------
+    baseline = results[0][7]
+    for row in results:
+        if row[7] != baseline:
+            print("\nWarning: Result mismatch detected!")
+            break
+
+    # Save and display
+    save_results_to_csv(results)
+    print_results_table(results)
+
+    print(f"\nResults saved to:\n{CSV_FILE}")
+
+
+if __name__ == "__main__":
+    mp.freeze_support()  # Important for Windows
+    main()
